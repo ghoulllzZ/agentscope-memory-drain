@@ -1,5 +1,5 @@
 diff --git a/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py b/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py
-index 84b393b..a7d4d25 100644
+index 84b393b..2601d4f 100644
 --- a/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py
 +++ b/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py
 @@ -15,6 +15,7 @@ from __future__ import annotations
@@ -10,41 +10,7 @@ index 84b393b..a7d4d25 100644
  from typing import (
      Any,
      AsyncGenerator,
-@@ -84,6 +85,33 @@ def _looks_async(method: Any) -> bool:
-     return inspect.iscoroutinefunction(inspect.unwrap(method))
- 
- 
-+def _normalize_drain_timeout(timeout: float | None) -> float | None:
-+    """Validate and normalize a ``drain()`` timeout argument."""
-+    if timeout is None:
-+        return None
-+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-+        raise TypeError(
-+            "timeout must be a float, int, or None, got "
-+            f"{type(timeout).__name__}.",
-+        )
-+    if isinstance(timeout, int):
-+        if timeout < 0:
-+            raise ValueError(
-+                f"timeout must be non-negative or None, got {timeout!r}.",
-+            )
-+        try:
-+            return float(timeout)
-+        except OverflowError:
-+            return None
-+    if math.isnan(timeout) or timeout < 0:
-+        raise ValueError(
-+            f"timeout must be non-negative or None, got {timeout!r}.",
-+        )
-+    if math.isinf(timeout):
-+        return None
-+    return timeout
-+
-+
- DEFAULT_MEMORY_SECTION_HEADER = "## Relevant memories from past conversations"
- DEFAULT_MEMORY_SECTION_INTRO = (
-     "The following memories about the user may be relevant. "
-@@ -437,6 +465,52 @@ class Mem0Middleware(MiddlewareBase):
+@@ -437,6 +438,47 @@ class Mem0Middleware(MiddlewareBase):
              return []
          return _build_memory_tools(self)
  
@@ -54,46 +20,304 @@ index 84b393b..a7d4d25 100644
 +        return sum(1 for task in self._background_writes if not task.done())
 +
 +    async def drain(self, *, timeout: float | None = None) -> int:
-+        """Wait for a snapshot of outstanding background write tasks without
-+        cancelling them.
-+
-+        Only tasks already scheduled and unfinished when this coroutine begins
-+        executing are awaited; writes scheduled concurrently afterwards are
-+        left for a subsequent call. Completion confirms only that each
-+        snapshotted local write task has settled (whether ``client.add(...)``
-+        returned normally or raised and was logged) — it does not guarantee
-+        successful persistence or completion of asynchronous remote indexing
-+        on hosted Mem0 Platform.
++        """Wait for a snapshot of pending background writes without cancelling.
 +
 +        Args:
 +            timeout (`float | None`, optional):
-+                Maximum seconds to wait. ``None`` waits indefinitely, ``0``
-+                polls immediately without waiting, and negative or ``NaN``
-+                values raise ``ValueError``.
++                Max seconds to wait (``None`` waits indefinitely, ``0`` polls
++                without waiting).
 +
 +        Returns:
 +            `int`:
-+                Number of tasks from the snapshot still running when
-+                ``drain`` returns (``0`` means the snapshot drained
-+                completely).
-+
-+        Raises:
-+            TypeError:
-+                If ``timeout`` is a ``bool`` or not a real number / ``None``.
-+            ValueError:
-+                If ``timeout`` is negative or ``NaN``.
++                Snapshotted tasks still running when returning (``0`` if all
++                finished).
 +        """
-+        effective_timeout = _normalize_drain_timeout(timeout)
++        if timeout is not None:
++            if math.isnan(timeout) or timeout < 0:
++                raise ValueError(
++                    f"timeout must be non-negative or None, got {timeout!r}.",
++                )
++            if math.isinf(timeout):
++                timeout = None
++
 +        snapshot = {
 +            task for task in self._background_writes if not task.done()
 +        }
++        if asyncio.current_task() in snapshot:
++            raise RuntimeError(
++                "Cannot call Mem0Middleware.drain() from inside a tracked "
++                "background write task.",
++            )
 +        if not snapshot:
 +            return 0
-+        if effective_timeout == 0.0:
++        if timeout == 0:
 +            return len(snapshot)
-+        _, pending = await asyncio.wait(snapshot, timeout=effective_timeout)
++        _, pending = await asyncio.wait(snapshot, timeout=timeout)
 +        return len(pending)
 +
      # ==================================================================
      # mem0 client construction
      # ==================================================================
+diff --git a/tests/mem0_middleware_test.py b/tests/mem0_middleware_test.py
+index 16ddfed..22c6b9c 100644
+--- a/tests/mem0_middleware_test.py
++++ b/tests/mem0_middleware_test.py
+@@ -16,6 +16,7 @@ inspect what the public API just did.
+ """
+ import asyncio
+ import gc
++import math
+ from collections.abc import AsyncIterator
+ from datetime import date
+ from unittest.async_case import IsolatedAsyncioTestCase
+@@ -1133,3 +1134,250 @@ class TestBackgroundWriteAnchoring(IsolatedAsyncioTestCase):
+         for task in tasks:
+             task.cancel()
+         await asyncio.gather(*tasks, return_exceptions=True)
++
++
++class TestBackgroundWriteDrain(IsolatedAsyncioTestCase):
++    """Graceful non-cancelling drain for ``await_write=False`` tasks."""
++
++    async def test_drain_empty_returns_zero(self) -> None:
++        """Draining with no pending writes returns 0 immediately."""
++        mw = Mem0Middleware(
++            user_id="alice",
++            client=_FakeAsyncMem0Client(),
++            await_write=False,
++        )
++        self.assertEqual(mw.pending_writes, 0)
++        self.assertEqual(await mw.drain(), 0)
++        self.assertEqual(await mw.drain(timeout=0), 0)
++
++    async def test_drain_waits_for_pending_writes(self) -> None:
++        """drain() awaits all snapshotted writes until they finish."""
++        gate = asyncio.Event()
++        started = asyncio.Event()
++
++        class GatedClient(_FakeAsyncMem0Client):
++            async def add(
++                self,
++                messages: list[dict],
++                **kwargs: Any,
++            ) -> None:
++                started.set()
++                await gate.wait()
++                self.add_calls.append({"messages": messages, **kwargs})
++
++        client = GatedClient()
++        mw = Mem0Middleware(
++            user_id="alice",
++            client=client,
++            await_write=False,
++        )
++        await mw._dispatch_write(
++            [{"role": "user", "content": "hi"}],
++            user_id="alice",
++            agent_id=None,
++        )
++        await started.wait()
++        self.assertEqual(mw.pending_writes, 1)
++
++        gate.set()
++        self.assertEqual(await mw.drain(timeout=1.0), 0)
++        self.assertEqual(mw.pending_writes, 0)
++        self.assertEqual(len(client.add_calls), 1)
++
++    async def test_drain_timeout_does_not_cancel_writes(self) -> None:
++        """Timed-out background writes keep running until released."""
++        gate = asyncio.Event()
++        started = asyncio.Event()
++        cancelled = False
++
++        class SlowClient(_FakeAsyncMem0Client):
++            async def add(
++                self,
++                messages: list[dict],
++                **kwargs: Any,
++            ) -> None:
++                nonlocal cancelled
++                started.set()
++                try:
++                    await gate.wait()
++                except asyncio.CancelledError:
++                    cancelled = True
++                    raise
++                self.add_calls.append({"messages": messages, **kwargs})
++
++        client = SlowClient()
++        mw = Mem0Middleware(
++            user_id="alice",
++            client=client,
++            await_write=False,
++        )
++        await mw._dispatch_write(
++            [{"role": "user", "content": "slow"}],
++            user_id="alice",
++            agent_id=None,
++        )
++        await started.wait()
++
++        self.assertEqual(await mw.drain(timeout=0.02), 1)
++        self.assertFalse(cancelled)
++
++        gate.set()
++        self.assertEqual(await mw.drain(timeout=1.0), 0)
++        self.assertEqual(len(client.add_calls), 1)
++        self.assertFalse(cancelled)
++
++    async def test_caller_cancellation_does_not_cancel_writes(self) -> None:
++        """Cancelling a drain() waiter leaves background writes intact."""
++        gate = asyncio.Event()
++        started = asyncio.Event()
++        cancelled = False
++
++        class SlowClient(_FakeAsyncMem0Client):
++            async def add(
++                self,
++                messages: list[dict],
++                **kwargs: Any,
++            ) -> None:
++                nonlocal cancelled
++                started.set()
++                try:
++                    await gate.wait()
++                except asyncio.CancelledError:
++                    cancelled = True
++                    raise
++                self.add_calls.append({"messages": messages, **kwargs})
++
++        client = SlowClient()
++        mw = Mem0Middleware(
++            user_id="alice",
++            client=client,
++            await_write=False,
++        )
++        await mw._dispatch_write(
++            [{"role": "user", "content": "keep"}],
++            user_id="alice",
++            agent_id=None,
++        )
++        await started.wait()
++
++        waiter = asyncio.create_task(mw.drain())
++        await asyncio.sleep(0)
++        waiter.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await waiter
++
++        self.assertFalse(cancelled)
++        gate.set()
++        self.assertEqual(await mw.drain(timeout=1.0), 0)
++        self.assertEqual(len(client.add_calls), 1)
++
++    async def test_drain_snapshot_ignores_concurrent_writes(self) -> None:
++        """Writes scheduled after drain() starts do not livelock that call."""
++        first_gate = asyncio.Event()
++        second_gate = asyncio.Event()
++        gates = [first_gate, second_gate]
++
++        class TwoStageClient(_FakeAsyncMem0Client):
++            async def add(
++                self,
++                messages: list[dict],
++                **kwargs: Any,
++            ) -> None:
++                gate = gates.pop(0)
++                await gate.wait()
++                self.add_calls.append({"messages": messages, **kwargs})
++
++        mw = Mem0Middleware(
++            user_id="alice",
++            client=TwoStageClient(),
++            await_write=False,
++        )
++        await mw._dispatch_write(
++            [{"role": "user", "content": "one"}],
++            user_id="alice",
++            agent_id=None,
++        )
++        drain_task = asyncio.create_task(mw.drain(timeout=1.0))
++        await asyncio.sleep(0)
++
++        await mw._dispatch_write(
++            [{"role": "user", "content": "two"}],
++            user_id="alice",
++            agent_id=None,
++        )
++        await asyncio.sleep(0)
++
++        first_gate.set()
++        self.assertEqual(await drain_task, 0)
++        self.assertEqual(mw.pending_writes, 1)
++
++        second_gate.set()
++        self.assertEqual(await mw.drain(timeout=1.0), 0)
++
++    async def test_failed_write_logs_and_settles_without_raising(
++        self,
++    ) -> None:
++        """Background add failures stay logged rather than raised by drain."""
++        attempts = 0
++
++        class FailingClient(_FakeAsyncMem0Client):
++            async def add(
++                self,
++                messages: list[dict],
++                **kwargs: Any,
++            ) -> None:
++                nonlocal attempts
++                attempts += 1
++                raise RuntimeError("boom")
++
++        mw = Mem0Middleware(
++            user_id="alice",
++            client=FailingClient(),
++            await_write=False,
++        )
++        with self.assertLogs("as", level="WARNING") as logs:
++            await mw._dispatch_write(
++                [{"role": "user", "content": "fail"}],
++                user_id="alice",
++                agent_id=None,
++            )
++            self.assertEqual(await mw.drain(timeout=1.0), 0)
++
++        self.assertEqual(attempts, 1)
++        self.assertEqual(mw.pending_writes, 0)
++        joined = "\n".join(logs.output)
++        self.assertIn("mem0 background add failed", joined)
++        self.assertIn("boom", joined)
++
++    async def test_invalid_timeout_and_reentrant_drain_raise(self) -> None:
++        """Negative/NaN timeouts raise ValueError; self-drain raises."""
++        mw = Mem0Middleware(
++            user_id="alice",
++            client=_FakeAsyncMem0Client(),
++            await_write=False,
++        )
++        for bad in (-0.1, math.nan, float("-inf")):
++            with self.assertRaises(ValueError):
++                await mw.drain(timeout=bad)
++
++        raised: list[Exception] = []
++
++        class ReentrantClient(_FakeAsyncMem0Client):
++            async def add(
++                self,
++                messages: list[dict],
++                **kwargs: Any,
++            ) -> None:
++                try:
++                    await mw.drain(timeout=0.05)
++                except RuntimeError as exc:
++                    raised.append(exc)
++
++        mw._client = ReentrantClient()
++        await mw._dispatch_write(
++            [{"role": "user", "content": "reenter"}],
++            user_id="alice",
++            agent_id=None,
++        )
++        self.assertEqual(await mw.drain(timeout=1.0), 0)
++        self.assertEqual(len(raised), 1)

@@ -58,6 +58,14 @@ class BackgroundWriteTracker:
     Tasks scheduled via :meth:`spawn` are anchored in an internal set until
     their done callback removes them, preventing premature GC while still
     exposing a non-cancelling :meth:`drain` operation for graceful shutdown.
+
+    Notes:
+        - All methods must be called from the same running asyncio event loop.
+        - Callers passing coroutines to :meth:`spawn` are responsible for
+          handling or logging exceptions inside the coroutine (as
+          ``Mem0Middleware._bg`` does) or via a done callback; :meth:`drain`
+          awaits settlement through :func:`asyncio.wait` and does not
+          retrieve or re-raise task exceptions.
     """
 
     def __init__(self) -> None:
@@ -129,9 +137,16 @@ class BackgroundWriteTracker:
             - If the caller awaiting ``drain`` is cancelled,
               ``asyncio.CancelledError`` propagates to the caller while the
               underlying background write tasks keep running.
+            - Calling ``drain`` from inside one of its own tracked background
+              tasks raises ``RuntimeError`` to avoid self-deadlock.
         """
         effective_timeout = validate_timeout(timeout)
         snapshot = {task for task in self._tasks if not task.done()}
+        if asyncio.current_task() in snapshot:
+            raise RuntimeError(
+                "Cannot call drain() from inside a tracked background write "
+                "task.",
+            )
         if not snapshot:
             return 0
         if effective_timeout == 0.0:

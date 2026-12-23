@@ -23,17 +23,24 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/ghoulllzZ/agentscope-memory-drain"
+Repository = "https://github.com/ghoulllzZ/agentscope-memory-drain"
+Issues = "https://github.com/ghoulllzZ/agentscope-memory-drain/issues"
+
 [project.optional-dependencies]
 dev = [
-    "black>=24.0",
+    "black==24.4.2",
     "flake8>=7.0",
     "mypy>=1.10",
     "pylint>=3.0",
-    "pytest>=8.0",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+agentscope_memory_drain = ["py.typed"]
 
 [tool.black]
 line-length = 79

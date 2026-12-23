@@ -228,3 +228,36 @@ class TestBackgroundWriteTracker(IsolatedAsyncioTestCase):
         self.assertEqual(tracker.pending_writes, 0)
         self.assertEqual(await tracker.drain(timeout=0), 0)
         self.assertEqual(await tracker.drain(timeout=1.0), 0)
+
+    async def test_reentrant_drain_from_tracked_task_raises(self) -> None:
+        """Calling drain() inside a tracked task fails fast instead of
+        self-deadlocking."""
+        tracker = BackgroundWriteTracker()
+        raised: list[Exception] = []
+
+        async def _self_drain() -> None:
+            try:
+                await tracker.drain(timeout=0.05)
+            except RuntimeError as exc:
+                raised.append(exc)
+
+        task = tracker.spawn(_self_drain())
+        await task
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(tracker.pending_writes, 0)
+
+    async def test_externally_cancelled_task_settles_cleanly(self) -> None:
+        """External cancellation of a tracked task lets drain() finish."""
+        tracker = BackgroundWriteTracker()
+        gate = asyncio.Event()
+
+        async def _blocked() -> None:
+            await gate.wait()
+
+        task = tracker.spawn(_blocked())
+        await asyncio.sleep(0)
+        task.cancel()
+
+        self.assertEqual(await tracker.drain(timeout=1.0), 0)
+        self.assertTrue(task.cancelled())
+        self.assertEqual(tracker.pending_writes, 0)

@@ -4,8 +4,8 @@
 This module intentionally does **not** fork or monkeypatch AgentScope.
 It serves two purposes:
 
-1. ``ReferenceMem0Middleware`` mirrors the exact write-back dispatch and
-   anchoring behavior of upstream
+1. ``ReferenceMem0Middleware`` mirrors the core write-back dispatch and
+   anchoring semantics of upstream
    ``agentscope.middleware._longterm_memory._mem0._middleware.Mem0Middleware``
    so demos and tests run with zero external dependencies.
 2. ``drain_mem0_middleware`` / ``pending_mem0_writes`` act as a read-only
@@ -16,6 +16,7 @@ It serves two purposes:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 import logging
 from typing import Any, Protocol, runtime_checkable
 
@@ -142,7 +143,7 @@ class ReferenceMem0Middleware:
         agent_id: str | None,
     ) -> dict[str, Any] | None:
         kwargs: dict[str, Any] = {"user_id": user_id}
-        if agent_id is not None:
+        if agent_id:
             kwargs["agent_id"] = agent_id
         return await self._client.add(messages, **kwargs)
 
@@ -153,7 +154,7 @@ class ReferenceMem0Middleware:
         user_id: str,
         agent_id: str | None,
     ) -> None:
-        """Mirror upstream ``Mem0Middleware._dispatch_write`` exactly."""
+        """Mirror core upstream ``Mem0Middleware`` write-dispatch semantics."""
         if self._await_write:
             try:
                 await self._async_add(
@@ -189,6 +190,44 @@ class ReferenceMem0Middleware:
 _MISSING = object()
 
 
+def _snapshot_background_writes(
+    middleware: Any,
+    *,
+    primary_attr: str,
+) -> set[asyncio.Task[Any]]:
+    """Read and validate unfinished tasks from ``_background_writes``.
+
+    Raises:
+        TypeError:
+            If ``_background_writes`` is missing, not an iterable of
+            ``asyncio.Task`` instances, or is a ``str``/``bytes`` object.
+    """
+    raw_tasks: Any = getattr(middleware, "_background_writes", _MISSING)
+    if raw_tasks is _MISSING:
+        raise TypeError(
+            f"{type(middleware).__name__} does not expose `{primary_attr}` "
+            "or `_background_writes`; incompatible middleware version.",
+        )
+    if isinstance(raw_tasks, (str, bytes)) or not isinstance(
+        raw_tasks,
+        Iterable,
+    ):
+        raise TypeError(
+            "middleware._background_writes must be an iterable of "
+            f"asyncio.Task objects, got {type(raw_tasks).__name__}.",
+        )
+    snapshot: set[asyncio.Task[Any]] = set()
+    for item in tuple(raw_tasks):
+        if not isinstance(item, asyncio.Task):
+            raise TypeError(
+                "middleware._background_writes entries must be asyncio.Task "
+                f"instances, got {type(item).__name__}.",
+            )
+        if not item.done():
+            snapshot.add(item)
+    return snapshot
+
+
 def pending_mem0_writes(middleware: Any) -> int:
     """Count unfinished background writes on any Mem0Middleware-like object.
 
@@ -198,9 +237,9 @@ def pending_mem0_writes(middleware: Any) -> int:
     Raises:
         TypeError:
             If ``middleware`` exposes neither an ``int`` ``pending_writes``
-            attribute nor a ``_background_writes`` task collection.
+            attribute nor a valid ``_background_writes`` task collection.
     """
-    public_count = getattr(middleware, "pending_writes", _MISSING)
+    public_count: Any = getattr(middleware, "pending_writes", _MISSING)
     if public_count is not _MISSING:
         if isinstance(public_count, int) and not isinstance(
             public_count,
@@ -212,13 +251,12 @@ def pending_mem0_writes(middleware: Any) -> int:
             f"{type(public_count).__name__}.",
         )
 
-    raw_tasks = getattr(middleware, "_background_writes", _MISSING)
-    if raw_tasks is _MISSING:
-        raise TypeError(
-            f"{type(middleware).__name__} does not expose `pending_writes` "
-            "or `_background_writes`; incompatible middleware version.",
-        )
-    return sum(1 for task in tuple(raw_tasks) if not task.done())
+    return len(
+        _snapshot_background_writes(
+            middleware,
+            primary_attr="pending_writes",
+        ),
+    )
 
 
 async def drain_mem0_middleware(
@@ -250,20 +288,22 @@ async def drain_mem0_middleware(
 
     Raises:
         TypeError:
-            If ``middleware`` exposes neither ``drain`` nor
-            ``_background_writes``, or if native ``drain`` does not return
-            an ``int``.
+            If ``middleware`` exposes neither ``drain`` nor a valid
+            ``_background_writes`` task collection, or if native ``drain``
+            does not return an ``int``.
+        RuntimeError:
+            If called from inside one of the tracked background write tasks.
     """
     effective_timeout = validate_timeout(timeout)
 
-    native_drain = getattr(middleware, "drain", _MISSING)
+    native_drain: Any = getattr(middleware, "drain", _MISSING)
     if native_drain is not _MISSING:
         if not callable(native_drain):
             raise TypeError(
                 "middleware.drain must be callable, got "
                 f"{type(native_drain).__name__}.",
             )
-        result = await native_drain(timeout=effective_timeout)
+        result: Any = await native_drain(timeout=effective_timeout)
         if not isinstance(result, int) or isinstance(result, bool):
             raise TypeError(
                 "middleware.drain() must return an int, got "
@@ -271,13 +311,15 @@ async def drain_mem0_middleware(
             )
         return result
 
-    raw_tasks = getattr(middleware, "_background_writes", _MISSING)
-    if raw_tasks is _MISSING:
-        raise TypeError(
-            f"{type(middleware).__name__} does not expose `drain()` or "
-            "`_background_writes`; incompatible middleware version.",
+    snapshot = _snapshot_background_writes(
+        middleware,
+        primary_attr="drain()",
+    )
+    if asyncio.current_task() in snapshot:
+        raise RuntimeError(
+            "Cannot call drain_mem0_middleware() from inside a tracked "
+            "background write task.",
         )
-    snapshot = {task for task in tuple(raw_tasks) if not task.done()}
     if not snapshot:
         return 0
     if effective_timeout == 0.0:

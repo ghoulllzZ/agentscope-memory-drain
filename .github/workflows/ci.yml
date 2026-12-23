@@ -22,7 +22,26 @@ jobs:
         env:
           PYTHONPATH: src
         run: python -m unittest discover -s tests -v
-      - name: Run before/after teardown demo
+      - name: Run before/after teardown demo with invariant checks
         env:
           PYTHONPATH: src
-        run: python -m examples.demo
+        run: python -m examples.demo --check
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dev linters and type checker
+        run: pip install -e ".[dev]"
+      - name: Check formatting (black 79-col)
+        run: black --check --line-length 79 src tests examples
+      - name: Check lint (flake8)
+        run: flake8 --max-line-length=79 src tests examples
+      - name: Check strict typing (mypy)
+        env:
+          PYTHONPATH: src
+        run: mypy --strict src tests examples

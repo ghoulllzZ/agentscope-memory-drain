@@ -17,6 +17,7 @@ from agentscope_memory_drain.fakes import (
     SlowFakeMem0Client,
     UnanchoredBlockingMem0Client,
 )
+from examples.demo import run_demo, verify_demo_results
 
 
 class TestReferenceMem0MiddlewareDrain(IsolatedAsyncioTestCase):
@@ -146,6 +147,65 @@ class TestReferenceMem0MiddlewareDrain(IsolatedAsyncioTestCase):
         self.assertEqual(await mw.drain(timeout=0), 1)
         self.assertEqual(len(client.add_calls), 1)
 
+    async def test_await_write_true_persists_inline_and_logs_failures(
+        self,
+    ) -> None:
+        """Inline mode awaits writes immediately and logs failures safely."""
+        client = SlowFakeMem0Client(delay=0.01, fail_on_call={2})
+        mw = ReferenceMem0Middleware(
+            user_id="alice",
+            client=client,
+            await_write=True,
+        )
+
+        await mw.record_turn("u1", "a1")
+        with self.assertLogs(
+            "agentscope_memory_drain.adapter",
+            level="WARNING",
+        ):
+            await mw.record_turn("u2", "a2")
+
+        self.assertEqual(mw.pending_writes, 0)
+        self.assertEqual(await mw.drain(timeout=1.0), 0)
+        self.assertEqual(len(client.completed), 1)
+        self.assertEqual(client.failed_calls, 1)
+
+    async def test_empty_agent_id_omitted_like_upstream(self) -> None:
+        """Empty agent_id is omitted from client.add kwargs (if agent_id:)."""
+        seen_kwargs: list[dict[str, Any]] = []
+
+        class RecordingClient:
+            async def search(
+                self,
+                query: str,
+                **kwargs: Any,
+            ) -> dict[str, Any]:
+                _ = (query, kwargs)
+                return {"results": []}
+
+            async def add(
+                self,
+                messages: list[dict[str, str]],
+                **kwargs: Any,
+            ) -> dict[str, Any]:
+                _ = messages
+                seen_kwargs.append(kwargs)
+                return {"results": []}
+
+        mw = ReferenceMem0Middleware(
+            user_id="alice",
+            agent_id="",
+            client=RecordingClient(),
+            await_write=True,
+        )
+        await mw.record_turn("hi", "hello")
+        self.assertEqual(seen_kwargs, [{"user_id": "alice"}])
+
+    def test_demo_comparison_invariants(self) -> None:
+        """Symmetric before/after demo reproduces loss without drain."""
+        before_client, after_client, remaining = run_demo()
+        verify_demo_results(before_client, after_client, remaining)
+
 
 class TestStopgapDrainHelper(IsolatedAsyncioTestCase):
     """Tests for non-monkeypatching drain_mem0_middleware() helper."""
@@ -226,3 +286,51 @@ class TestStopgapDrainHelper(IsolatedAsyncioTestCase):
 
         with self.assertRaises(TypeError):
             await drain_mem0_middleware(BadReturnMiddleware(), timeout=1.0)
+
+    async def test_corrupt_background_writes_raises_type_error(self) -> None:
+        """Non-iterable or non-Task _background_writes fails with TypeError."""
+
+        class NonIterableMiddleware:
+            _background_writes = 123
+
+        class StringMiddleware:
+            _background_writes = "not-a-task-set"
+
+        class BadEntryMiddleware:
+            _background_writes = [None]
+
+        for bad_mw in (
+            NonIterableMiddleware(),
+            StringMiddleware(),
+            BadEntryMiddleware(),
+        ):
+            with self.subTest(middleware=type(bad_mw).__name__):
+                with self.assertRaises(TypeError):
+                    pending_mem0_writes(bad_mw)
+                with self.assertRaises(TypeError):
+                    await drain_mem0_middleware(bad_mw, timeout=0.1)
+
+    async def test_stopgap_reentrant_drain_raises_runtime_error(self) -> None:
+        """Stopgap helper refuses to self-deadlock inside a tracked task."""
+        raised: list[Exception] = []
+
+        class LegacySelfDrainMiddleware:
+            def __init__(self) -> None:
+                self._background_writes: set[asyncio.Task[None]] = set()
+
+            def schedule(self) -> asyncio.Task[None]:
+                async def _bg() -> None:
+                    try:
+                        await drain_mem0_middleware(self, timeout=0.05)
+                    except RuntimeError as exc:
+                        raised.append(exc)
+
+                task = asyncio.create_task(_bg())
+                self._background_writes.add(task)
+                task.add_done_callback(self._background_writes.discard)
+                return task
+
+        mw = LegacySelfDrainMiddleware()
+        await mw.schedule()
+        self.assertEqual(len(raised), 1)
+        self.assertEqual(pending_mem0_writes(mw), 0)
