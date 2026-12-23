@@ -1,0 +1,99 @@
+diff --git a/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py b/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py
+index 84b393b..a7d4d25 100644
+--- a/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py
++++ b/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py
+@@ -15,6 +15,7 @@ from __future__ import annotations
+ import asyncio
+ import inspect
+ import json
++import math
+ from typing import (
+     Any,
+     AsyncGenerator,
+@@ -84,6 +85,33 @@ def _looks_async(method: Any) -> bool:
+     return inspect.iscoroutinefunction(inspect.unwrap(method))
+ 
+ 
++def _normalize_drain_timeout(timeout: float | None) -> float | None:
++    """Validate and normalize a ``drain()`` timeout argument."""
++    if timeout is None:
++        return None
++    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
++        raise TypeError(
++            "timeout must be a float, int, or None, got "
++            f"{type(timeout).__name__}.",
++        )
++    if isinstance(timeout, int):
++        if timeout < 0:
++            raise ValueError(
++                f"timeout must be non-negative or None, got {timeout!r}.",
++            )
++        try:
++            return float(timeout)
++        except OverflowError:
++            return None
++    if math.isnan(timeout) or timeout < 0:
++        raise ValueError(
++            f"timeout must be non-negative or None, got {timeout!r}.",
++        )
++    if math.isinf(timeout):
++        return None
++    return timeout
++
++
+ DEFAULT_MEMORY_SECTION_HEADER = "## Relevant memories from past conversations"
+ DEFAULT_MEMORY_SECTION_INTRO = (
+     "The following memories about the user may be relevant. "
+@@ -437,6 +465,52 @@ class Mem0Middleware(MiddlewareBase):
+             return []
+         return _build_memory_tools(self)
+ 
++    @property
++    def pending_writes(self) -> int:
++        """Number of background write tasks currently not finished."""
++        return sum(1 for task in self._background_writes if not task.done())
++
++    async def drain(self, *, timeout: float | None = None) -> int:
++        """Wait for a snapshot of outstanding background write tasks without
++        cancelling them.
++
++        Only tasks already scheduled and unfinished when this coroutine begins
++        executing are awaited; writes scheduled concurrently afterwards are
++        left for a subsequent call. Completion confirms only that each
++        snapshotted local write task has settled (whether ``client.add(...)``
++        returned normally or raised and was logged) — it does not guarantee
++        successful persistence or completion of asynchronous remote indexing
++        on hosted Mem0 Platform.
++
++        Args:
++            timeout (`float | None`, optional):
++                Maximum seconds to wait. ``None`` waits indefinitely, ``0``
++                polls immediately without waiting, and negative or ``NaN``
++                values raise ``ValueError``.
++
++        Returns:
++            `int`:
++                Number of tasks from the snapshot still running when
++                ``drain`` returns (``0`` means the snapshot drained
++                completely).
++
++        Raises:
++            TypeError:
++                If ``timeout`` is a ``bool`` or not a real number / ``None``.
++            ValueError:
++                If ``timeout`` is negative or ``NaN``.
++        """
++        effective_timeout = _normalize_drain_timeout(timeout)
++        snapshot = {
++            task for task in self._background_writes if not task.done()
++        }
++        if not snapshot:
++            return 0
++        if effective_timeout == 0.0:
++            return len(snapshot)
++        _, pending = await asyncio.wait(snapshot, timeout=effective_timeout)
++        return len(pending)
++
+     # ==================================================================
+     # mem0 client construction
+     # ==================================================================
