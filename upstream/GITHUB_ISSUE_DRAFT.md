@@ -25,6 +25,7 @@ Short-lived scripts (`asyncio.run(...)`), per-task workers closing the async `me
 
 ```python
 import asyncio
+from types import SimpleNamespace
 from agentscope.message import AssistantMsg, UserMsg
 from agentscope.middleware import Mem0Middleware
 
@@ -55,8 +56,9 @@ async def run(client: SlowFakeMem0Client) -> None:
     async def next_handler(**_kwargs):
         yield AssistantMsg("assistant", "Noted.")
 
+    fake_agent = SimpleNamespace(state=SimpleNamespace(context=[]))
     async for _ in mw.on_reply(
-        agent=None,  # unused when search() returns no memories
+        agent=fake_agent,
         input_kwargs={
             "inputs": UserMsg("user", "Prefer quiet south-facing rooms."),
         },
