@@ -1,8 +1,8 @@
 # Upstream GitHub Issue Draft (`agentscope-ai/agentscope`)
 
 > - **Target repo**: `https://github.com/agentscope-ai/agentscope/issues/new`
-> - **Contribution workflow**: Per AgentScope's [`CONTRIBUTING.md`](https://github.com/agentscope-ai/agentscope/blob/1ede9c6/CONTRIBUTING.md), open an issue to align on public API design before submitting a PR, then link the PR with `Fixes #<number>` or `Refs #<number>`.
-> - **Verified upstream baseline**: [`agentscope-ai/agentscope@1ede9c6`](https://github.com/agentscope-ai/agentscope/commit/1ede9c6)
+> - **Contribution workflow**: Per AgentScope's [`CONTRIBUTING.md`](https://github.com/agentscope-ai/agentscope/blob/bb5f62f/CONTRIBUTING.md), open an issue to align on public API design before submitting a PR, then link the PR with `Fixes #<number>` or `Refs #<number>`.
+> - **Verified upstream baseline**: [`agentscope-ai/agentscope@bb5f62f`](https://github.com/agentscope-ai/agentscope/commit/bb5f62f)
 > - **Reference repo**: `https://github.com/ghoulllzZ/agentscope-memory-drain`
 
 ---
@@ -17,25 +17,15 @@
 
 ### Problem
 
-When `Mem0Middleware` runs with `await_write=False`, post-turn writes are dispatched as background `asyncio.Task`s and anchored in private `self._background_writes` (added in #4257 in `Mem0Middleware.__init__` and `Mem0Middleware._dispatch_write` of [`src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py`](https://github.com/agentscope-ai/agentscope/blob/1ede9c6/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py), verified at `1ede9c6`) so CPython's GC does not drop them mid-flight.
+When `Mem0Middleware` runs with `await_write=False`, post-turn writes are anchored in private `self._background_writes` (PR #4257 in [`_mem0/_middleware.py`](https://github.com/agentscope-ai/agentscope/blob/bb5f62f/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py), verified at `bb5f62f`), but there is **no public API** to wait for outstanding writes before shutdown.
 
-However, `Mem0Middleware` currently exposes no public API for callers to wait for outstanding background writes before shutdown.
+Short-lived scripts (`asyncio.run(...)`), per-task workers closing the async `mem0` client, and test teardown currently lose in-flight writes unless they reach into private `mw._background_writes` (as [`tests/mem0_middleware_test.py`](https://github.com/agentscope-ai/agentscope/blob/bb5f62f/tests/mem0_middleware_test.py) does in `TestBackgroundWriteAnchoring._drain`). For comparison, sibling [`ReMeMiddleware.close()`](https://github.com/agentscope-ai/agentscope/blob/bb5f62f/src/agentscope/middleware/_longterm_memory/_reme/_middleware.py) notes that AgentScope does not manage middleware lifecycle and exposes an explicit teardown method.
 
-This affects any short-lived or cleanly-shutting-down caller using `await_write=False`:
-- CLI scripts or batch jobs exiting `asyncio.run(...)` right after the final `agent.reply(...)`
-- Per-task agents or HTTP/worker handlers tearing down and closing the underlying async `mem0` client
-- Tests trying to tear down cleanly without accessing private middleware attributes
-
-Even the repository's own test suite currently reaches into private `mw._background_writes` in `TestBackgroundWriteAnchoring._drain` inside [`tests/mem0_middleware_test.py`](https://github.com/agentscope-ai/agentscope/blob/1ede9c6/tests/mem0_middleware_test.py).
-
-Sibling middleware `ReMeMiddleware` already documents in `ReMeMiddleware.close()` ([`src/agentscope/middleware/_longterm_memory/_reme/_middleware.py`](https://github.com/agentscope-ai/agentscope/blob/1ede9c6/src/agentscope/middleware/_longterm_memory/_reme/_middleware.py)) that AgentScope does not manage middleware lifecycle and exposes an explicit teardown method. For `Mem0Middleware`, callers using `await_write=False` need a supported way to wait for in-flight local write tasks before shutting down.
-
-### Minimal Reproduction
-
-*(To keep the reproducer self-contained without configuring an LLM model/API key for a full `agent.reply(...)` turn, it invokes `_dispatch_write(...)` directly — the exact helper called at the end of `Mem0Middleware.on_reply(...)`.)*
+### Minimal Reproduction (Public `on_reply` Path, No API Key Required)
 
 ```python
 import asyncio
+from agentscope.message import AssistantMsg, UserMsg
 from agentscope.middleware import Mem0Middleware
 
 
@@ -61,16 +51,20 @@ class SlowFakeMem0Client:
 
 async def run(client: SlowFakeMem0Client) -> None:
     mw = Mem0Middleware(user_id="alice", client=client, await_write=False)
-    await mw._dispatch_write(
-        [
-            {"role": "user", "content": "Prefer quiet south-facing rooms."},
-            {"role": "assistant", "content": "Noted."},
-        ],
-        user_id="alice",
-        agent_id=None,
-    )
+
+    async def next_handler(**_kwargs):
+        yield AssistantMsg("assistant", "Noted.")
+
+    async for _ in mw.on_reply(
+        agent=None,  # unused when search() returns no memories
+        input_kwargs={
+            "inputs": UserMsg("user", "Prefer quiet south-facing rooms."),
+        },
+        next_handler=next_handler,
+    ):
+        pass
     await client.started.wait()
-    # Returning immediately lets asyncio.run() cancel the pending write task
+    # Returning immediately lets asyncio.run() cancel the background write
     # because there is no public drain API to await before loop shutdown.
 
 
@@ -80,28 +74,26 @@ print(f"saved={len(client.saved)}, cancelled={client.cancelled}")
 # Output: saved=0, cancelled=1
 ```
 
-### Proposed Direction
-
-Expose a minimal, non-cancelling `drain()` method on `Mem0Middleware` (and optionally a read-only `pending_writes` count):
+### Proposed Minimal API
 
 ```python
 async def drain(self, *, timeout: float | None = None) -> int:
-    """Wait for a snapshot of pending background writes without cancelling."""
+    """Wait for a snapshot of pending background writes without cancelling.
+
+    Returns the number of snapshotted tasks still pending when returning
+    (0 means the snapshot drained completely).
+    """
 ```
 
-Key behavioral boundaries:
-- **Snapshot at execution start**: Captures unfinished tasks (`not task.done()`) when the `drain()` coroutine begins executing; writes scheduled concurrently afterwards are left for a subsequent call so continuous traffic cannot livelock shutdown.
-- **Non-cancelling**: Uses `asyncio.wait` (not `asyncio.wait_for`). On timeout or caller cancellation, remaining background writes keep running. Note that if the caller proceeds to close the client or exit `asyncio.run(...)` with `remaining > 0`, those remaining tasks will still fail or be cancelled by loop teardown.
-- **Re-entrancy guard**: Calling `drain()` from inside one of its own tracked background write tasks raises `RuntimeError` instead of self-deadlocking.
-- **Honest completion guarantee**: Task completion confirms only that each snapshotted local write task has settled (whether `client.add(...)` returned normally or raised and was logged under `await_write=False`). Completion does **not** guarantee successful persistence or completion of asynchronous remote indexing on hosted Mem0 Platform.
-- **Hard cancellation out of scope**: `TestBackgroundWriteAnchoring._drain` intentionally cancels a permanently blocked `Future`; a pure non-cancelling `drain()` is meant for graceful shutdown rather than replacing forced cancellation in that test.
+Intended boundaries:
+- **Snapshot & non-cancelling**: Snapshots unfinished tasks (`not task.done()`) at execution start and uses `asyncio.wait` (not `asyncio.wait_for`), so concurrent writes cannot livelock shutdown and timeout/caller cancellation does not cancel in-flight writes.
+- **Re-entrancy guard**: Calling `drain()` from inside a tracked background write task raises `RuntimeError` instead of self-deadlocking.
+- **Honest scope**: Waits only for local `client.add(...)` tasks to settle (errors remain logged under `await_write=False`; no remote Mem0 Platform queue polling; does not replace hard cancellation in `TestBackgroundWriteAnchoring._drain`).
 
 ### Open Questions for Maintainers
 
-Before opening a PR, I would love feedback on three small design choices:
+1. **Naming & lifecycle**: Prefer non-terminal `drain(timeout=...)`, or aligning with `ReMeMiddleware.close()` / a broader middleware lifecycle hook?
+2. **Return type**: Is `int` (remaining snapshotted tasks; `0` when drained) preferred over `bool` or `None`?
+3. **Minimal surface**: Keep the first PR strictly to `drain()`, or also expose a read-only `pending_writes` property?
 
-1. **Naming & lifecycle alignment**: Should this be a non-terminal `drain(timeout=...)` (so callers can flush and continue using the middleware), or would you prefer aligning with `ReMeMiddleware.close()` or a broader middleware lifecycle hook?
-2. **Return shape**: Is returning `int` (number of snapshotted tasks still pending when returning, `0` when drained) preferred over `bool` or `None`?
-3. **Minimal surface area**: Should we also expose a read-only `pending_writes` property, or keep the first PR strictly to `drain()` only?
-
-A minimal, zero-dependency reference implementation with a deterministic before/after demo, `IsolatedAsyncioTestCase` regression suite, and a proposed minimal patch (verified against `agentscope@1ede9c6`, targeting Python 3.11+ per `CONTRIBUTING.md`) is available at https://github.com/ghoulllzZ/agentscope-memory-drain. Happy to open a small, clean PR once the preferred API shape is confirmed.
+A zero-dependency reference implementation, before/after demo, `IsolatedAsyncioTestCase` suite, and proposed minimal patch (targeting Python 3.11+ per `CONTRIBUTING.md`) are at https://github.com/ghoulllzZ/agentscope-memory-drain. Happy to open a small PR once the preferred API shape is confirmed.

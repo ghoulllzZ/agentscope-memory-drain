@@ -5,7 +5,7 @@
 
 [中文说明 (README.zh-CN.md)](README.zh-CN.md)
 
-Reference implementation, regression suite, and non-monkeypatching stopgap helper for **graceful shutdown of `Mem0Middleware` background writes** in [`agentscope-ai/agentscope`](https://github.com/agentscope-ai/agentscope) (verified against upstream `main` commit `1ede9c6`).
+Reference implementation, regression suite, and non-monkeypatching stopgap helper for **graceful shutdown of `Mem0Middleware` background writes** in [`agentscope-ai/agentscope`](https://github.com/agentscope-ai/agentscope) (verified against upstream `main` commit `bb5f62f`).
 
 > **Scope & Intent**: This repository is **not** a fork of AgentScope and does **not** monkeypatch AgentScope internals. It provides a minimal, self-contained reference implementation and reproducible demo supporting an upstream feature proposal to add a public `drain()` operation to `Mem0Middleware`. Once upstream ships a native `drain()` method, this package delegates directly to it and serves as a conformance/regression harness.
 
@@ -17,10 +17,10 @@ When `Mem0Middleware` is configured with `await_write=False`, post-turn memory w
 
 However, `Mem0Middleware` still exposes **no public API** to observe pending writes or wait for them to finish before shutdown. For any short-lived caller — CLI scripts (`asyncio.run(...)`), HTTP request/worker teardown, ephemeral agent disposal, or test cleanup — exiting after the final `agent.reply(...)` abruptly cancels or breaks in-flight writes to the mem0 client, silently losing the final turn's memory.
 
-## Evidence in Upstream AgentScope (`1ede9c6`)
+## Evidence in Upstream AgentScope (`bb5f62f`)
 
-1. [`src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py`](https://github.com/agentscope-ai/agentscope/blob/1ede9c6/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py) anchors background tasks in private `self._background_writes` inside `Mem0Middleware.__init__` and `Mem0Middleware._dispatch_write`, with no public `drain()` / `pending_writes` API.
-2. Upstream's own test suite ([`tests/mem0_middleware_test.py`](https://github.com/agentscope-ai/agentscope/blob/1ede9c6/tests/mem0_middleware_test.py), `TestBackgroundWriteAnchoring._drain`) reaches into private `mw._background_writes` to shut down cleanly:
+1. [`src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py`](https://github.com/agentscope-ai/agentscope/blob/bb5f62f/src/agentscope/middleware/_longterm_memory/_mem0/_middleware.py) anchors background tasks in private `self._background_writes` inside `Mem0Middleware.__init__` and `Mem0Middleware._dispatch_write`, with no public `drain()` / `pending_writes` API.
+2. Upstream's own test suite ([`tests/mem0_middleware_test.py`](https://github.com/agentscope-ai/agentscope/blob/bb5f62f/tests/mem0_middleware_test.py), `TestBackgroundWriteAnchoring._drain`) reaches into private `mw._background_writes` to shut down cleanly:
    ```python
    @staticmethod
    async def _drain(mw: Mem0Middleware) -> None:
@@ -30,7 +30,7 @@ However, `Mem0Middleware` still exposes **no public API** to observe pending wri
            task.cancel()
        await asyncio.gather(*tasks, return_exceptions=True)
    ```
-3. Sibling middleware [`ReMeMiddleware.close()`](https://github.com/agentscope-ai/agentscope/blob/1ede9c6/src/agentscope/middleware/_longterm_memory/_reme/_middleware.py) explicitly documents that AgentScope does not manage middleware lifecycle and provides a teardown method.
+3. Sibling middleware [`ReMeMiddleware.close()`](https://github.com/agentscope-ai/agentscope/blob/bb5f62f/src/agentscope/middleware/_longterm_memory/_reme/_middleware.py) explicitly documents that AgentScope does not manage middleware lifecycle and provides a teardown method.
 
 ---
 
@@ -137,7 +137,7 @@ remaining = await drain_mem0_middleware(mw, timeout=5.0)
 ## Upstream Proposal Artifacts
 
 - Ready-to-post GitHub Issue draft: [`upstream/GITHUB_ISSUE_DRAFT.md`](upstream/GITHUB_ISSUE_DRAFT.md)
-- Minimal patch preview (middleware + real `Mem0Middleware` unit tests against `agentscope@1ede9c6`): [`upstream/proposed_mem0_patch.diff`](upstream/proposed_mem0_patch.diff)
+- Minimal patch preview (middleware + real `Mem0Middleware` unit tests against `agentscope@bb5f62f`): [`upstream/proposed_mem0_patch.diff`](upstream/proposed_mem0_patch.diff)
 
 ## Roadmap
 
