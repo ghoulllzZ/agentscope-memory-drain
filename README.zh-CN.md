@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-面向 [`agentscope-ai/agentscope`](https://github.com/agentscope-ai/agentscope)（已核验上游 `main` 基线提交 `bb5f62f`）中 `Mem0Middleware(await_write=False)` 后台长期记忆写入的**可等待优雅退出参考实现、回归测试套件与上游 Issue/补丁草案**。
+面向 [`agentscope-ai/agentscope`](https://github.com/agentscope-ai/agentscope)（已核验上游 `main` 基线提交 `bb5f62f`）中 `Mem0Middleware(await_write=False)` 后台长期记忆写入的**可等待优雅退出参考实现、回归测试套件与上游提案与补丁草案**。
 
 ## 为什么做这个小工具
 
@@ -26,5 +26,6 @@ $env:PYTHONPATH="src"; python -m unittest discover -s tests -v
 - `src/agentscope_memory_drain/adapter.py`：无依赖 `ReferenceMem0Middleware` 与不 monkeypatch、带运行时类型校验的 `drain_mem0_middleware()` 过渡辅助函数
 - `examples/demo.py`：两端后端时序完全对称的一键前后对比 Demo（支持 `--check` 供 CI 断言）
 - `tests/`：完整异步边界回归测试
-- `upstream/GITHUB_ISSUE_DRAFT.md`：可直接粘贴到 `agentscope-ai/agentscope` 的英文首帖 Issue 草案（遵循官方 `CONTRIBUTING.md` 先开 Issue 讨论设计、后续 PR 关联 `Fixes #<n>` 或 `Refs #<n>` 的流程）
+- 上游提案已提交至 [AgentScope Discussion #5158](https://github.com/agentscope-ai/agentscope/discussions/5158)（该仓库的 Feature Request 模板将提案导向 Discussions），等待维护者确认 API 形态后再提交 PR
+- `upstream/GITHUB_ISSUE_DRAFT.md`：上游提案的原始英文草案
 - `upstream/proposed_mem0_patch.diff`：贴合上游 `bb5f62f`、79 列 Black / 类型注解风格的精简补丁预览（含真实 `Mem0Middleware` 单元测试）
