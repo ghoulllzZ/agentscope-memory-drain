@@ -136,13 +136,13 @@ remaining = await drain_mem0_middleware(mw, timeout=5.0)
 
 ## Upstream Proposal Artifacts
 
-- Ready-to-post GitHub Issue draft: [`upstream/GITHUB_ISSUE_DRAFT.md`](upstream/GITHUB_ISSUE_DRAFT.md)
+- Upstream proposal submitted as [AgentScope Discussion #5158](https://github.com/agentscope-ai/agentscope/discussions/5158) (the repository's Feature Request template routes proposals to Discussions); original draft: [`upstream/GITHUB_ISSUE_DRAFT.md`](upstream/GITHUB_ISSUE_DRAFT.md)
 - Minimal patch preview (middleware + real `Mem0Middleware` unit tests against `agentscope@bb5f62f`): [`upstream/proposed_mem0_patch.diff`](upstream/proposed_mem0_patch.diff)
 
 ## Roadmap
 
-1. Open the upstream Issue on `agentscope-ai/agentscope` and confirm API naming (`drain()` vs `close()`), return type (`int` vs `bool`/`None`), and whether `pending_writes` is desired.
-2. Submit a small, clean PR (`Fixes #<issue>` or `Refs #<issue>`) matching AgentScope's Python 3.11+ and Black (79-col) / flake8 / mypy / pre-commit gates.
+1. Confirm API naming (`drain()` vs `close()`), return type (`int` vs `bool`/`None`), and whether `pending_writes` is desired in [upstream Discussion #5158](https://github.com/agentscope-ai/agentscope/discussions/5158).
+2. Submit a small, clean PR referencing Discussion #5158, matching AgentScope's Python 3.11+ and Black (79-col) / flake8 / mypy / pre-commit gates.
 3. Once upstream ships native `drain()`, keep this repository purely as a thin conformance/regression test suite.
 
 ## License
